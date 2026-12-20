@@ -1,10 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ExternalLink, Maximize2, Minimize2, Pause, Play, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
+import { ExternalLink, Info, Maximize2, Minimize2, Pause, Play, Search, Volume2, VolumeX } from 'lucide-react';
+import LegalPage from './LegalPage';
+import AboutDialog from './AboutDialog';
 import './style.css';
 
-const topics = ['humor', 'receitas', 'tecnologia', 'natureza'];
 const orders = ['relevance', 'date', 'viewCount'];
+
+function makeSession(ids, search = '') {
+  const cursors = ids.map(topic => ({ topic, page: '', orderIndex: 0, done: false }));
+  return {
+    controller: new AbortController(), busy: false, pendingAdvance: false, cursorOffset: 0,
+    cursors, search,
+  };
+}
 
 function shuffle(items) {
   const result = [...items];
@@ -26,12 +35,15 @@ function readableTitle(title) {
 }
 
 function App() {
-  const [selected, setSelected] = useState([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchDraft, setSearchDraft] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
   const [feed, setFeed] = useState({ videos: [], index: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [exhausted, setExhausted] = useState(false);
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const infoDialog = useRef(null);
+  const aboutDialog = useRef(null);
   const [paused, setPaused] = useState(false);
   const [muted, setMuted] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -62,11 +74,19 @@ function App() {
     try {
       let fresh = [];
       for (let round = 0; round < 2 && !fresh.length; round++) {
-        const available = current.cursors.filter(cursor => !cursor.done);
+        const cursors = current.cursors;
+        const available = [];
+        for (let i = 0; i < cursors.length && available.length < 1; i++) {
+          const cursor = cursors[(current.cursorOffset + i) % cursors.length];
+          if (!cursor.done) available.push(cursor);
+        }
+        current.cursorOffset = (current.cursorOffset + Math.max(1, available.length)) % (cursors.length || 1);
         if (!available.length) break;
-        const pages = await Promise.all(available.map(async cursor => {
+        const results = await Promise.allSettled(available.map(async cursor => {
           const query = new URLSearchParams({
             topic: cursor.topic, order: orders[cursor.orderIndex], page: cursor.page,
+            ...(cursor.topic === 'busca' ? { q: current.search } : {}),
+            ...(cursor.variant !== undefined ? { variant: String(cursor.variant) } : {}),
           });
           const response = await fetch(`/api/videos?${query}`, { signal: current.controller.signal });
           if (!response.headers.get('content-type')?.includes('application/json')) {
@@ -75,21 +95,31 @@ function App() {
               : 'A busca de vídeos não está disponível agora.');
           }
           const data = await response.json();
-          if (!response.ok) throw new Error(data.error || 'Não foi possível buscar vídeos.');
+          if (!response.ok) {
+            const failure = new Error(data.error || 'Não foi possível buscar vídeos.');
+            failure.status = response.status;
+            throw failure;
+          }
           return { cursor, data };
         }));
         if (session.current !== current) return;
+        const pages = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+        if (!pages.length) {
+          const failure = results[0].reason;
+          throw failure;
+        }
         for (const { cursor, data } of pages) {
           cursor.page = data.nextPage || '';
           if (!cursor.page) {
             cursor.orderIndex++;
-            cursor.done = cursor.orderIndex >= orders.length;
+            cursor.done = cursor.topic === 'em-alta' || cursor.orderIndex >= orders.length;
           }
           for (const item of data.videos) {
             const key = `${item.platform}:${item.id}`;
             if (seen.current.has(key)) continue;
             seen.current.add(key);
-            fresh.push({ ...item, title: readableTitle(item.title) });
+            fresh.push({ ...item, title: readableTitle(item.title),
+              description: readableTitle(item.description || '') });
           }
         }
       }
@@ -125,20 +155,17 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    session.current = {
-      controller, busy: false, pendingAdvance: false,
-      cursors: (selected.length ? selected : topics).map(topic => ({
-        topic, page: '', orderIndex: 0, done: false,
-      })),
-    };
+    const current = makeSession(searchTerm ? ['busca'] : ['em-alta'], searchTerm);
+    session.current = current;
+    seen.current.clear();
     setFeed({ videos: [], index: 0 });
     setExhausted(false);
+    setError('');
     setPaused(false);
     setMuted(!soundEnabled.current);
     loadMore();
-    return () => { controller.abort(); session.current = null; };
-  }, [selected, loadMore]);
+    return () => { session.current?.controller.abort(); session.current = null; };
+  }, [searchTerm, loadMore]);
 
   useEffect(() => {
     if (feed.videos.length && feed.index >= feed.videos.length - 3 &&
@@ -146,7 +173,6 @@ function App() {
   }, [feed, loading, error, exhausted, loadMore]);
 
   const move = useCallback(direction => {
-    setFiltersOpen(false);
     if (direction < 0) {
       if (feed.index > 0) setFeed(current => ({ ...current, index: current.index - 1 }));
     } else if (feed.index < feed.videos.length - 1) {
@@ -162,7 +188,7 @@ function App() {
   useEffect(() => {
     const element = surface.current;
     function onWheel(event) {
-      if (event.target.closest('button, a, .filters-panel')) return;
+      if (event.target.closest('button, a, dialog')) return;
       event.preventDefault();
       const now = Date.now();
       if (now - wheelTime.current > 180) wheelDelta.current = 0;
@@ -176,7 +202,7 @@ function App() {
       }
     }
     function onKey(event) {
-      if (event.altKey || event.ctrlKey || event.metaKey || filtersOpen ||
+      if (event.altKey || event.ctrlKey || event.metaKey || infoDialog.current?.open || aboutDialog.current?.open ||
           event.target.closest('input, textarea, select')) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
@@ -189,7 +215,7 @@ function App() {
       element.removeEventListener('wheel', onWheel);
       window.removeEventListener('keydown', onKey);
     };
-  }, [move, filtersOpen]);
+  }, [move]);
 
   useEffect(() => {
     function syncFullscreen() { setFullscreen(Boolean(document.fullscreenElement)); }
@@ -210,14 +236,17 @@ function App() {
     }
   }
 
-  function toggleTopic(topic) {
-    setSelected(current => current.includes(topic)
-      ? current.filter(item => item !== topic) : [...current, topic]);
+  function submitSearch(event) {
+    event.preventDefault();
+    const next = searchDraft.trim();
+    setSearchTerm(next);
+    setSearchOpen(false);
   }
 
   return (
     <main ref={surface} className="feed" aria-label="Feed de vídeos"
       onTouchStart={event => {
+        if (searchOpen || infoDialog.current?.open || aboutDialog.current?.open) return;
         if (!event.target.closest('button, a, .filters-panel')) touchY.current = event.touches[0].clientY;
       }}
       onTouchEnd={event => {
@@ -237,43 +266,59 @@ function App() {
         </div>}
       </div>
       <header className="topbar">
-        <div className="brand"><span aria-hidden="true">▶</span> VERTICAL</div>
-        <div className="top-actions">
-          {document.fullscreenEnabled && <button aria-label={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-            title={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'} onClick={() => {
-              if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-              else document.documentElement.requestFullscreen().catch(() => {});
-            }}>{fullscreen ? <Minimize2 /> : <Maximize2 />}</button>}
-          <button aria-label="Temas" title="Temas" aria-expanded={filtersOpen}
-            onClick={() => setFiltersOpen(!filtersOpen)}><SlidersHorizontal /></button>
-        </div>
+        <div className="brand">VERTICAL</div>
       </header>
-      {filtersOpen && <div className="filters-panel">
-        <p>Escolha os temas</p>
-        <div className="chips">
-          <button aria-pressed={!selected.length} onClick={() => setSelected([])}>Todos</button>
-          {topics.map(topic => <button key={topic} aria-pressed={selected.includes(topic)}
-            onClick={() => toggleTopic(topic)}>{topic}</button>)}
-        </div>
-      </div>}
-      {video && <div className="bottom-bar">
-        <div className="video-info">
-          <span>{video.platform === 'tiktok' ? 'TikTok' : 'YouTube'} · {video.topic}</span>
-          <strong>{video.title}</strong>
-        </div>
-        <div className="actions">
+      <aside className="actions video-tools" aria-label="Controles do vídeo">
+        <button aria-label="Sobre o VERTICAL" title="Sobre o VERTICAL" aria-haspopup="dialog"
+          onClick={() => aboutDialog.current?.showModal()}>
+          <img src="/vertical-symbol.svg" alt="" />
+        </button>
+        <button aria-label="Buscar vídeos" title="Buscar vídeos" aria-expanded={searchOpen}
+          onClick={() => { setSearchDraft(searchTerm); setSearchOpen(!searchOpen); }}><Search /></button>
+        <>
+          <button aria-label="Informações do vídeo" title="Informações do vídeo" aria-haspopup="dialog"
+            disabled={!video} onClick={() => infoDialog.current?.showModal()}><Info /></button>
           <button aria-label={paused ? 'Retomar' : 'Pausar'} title={paused ? 'Retomar' : 'Pausar'}
-            onClick={() => { control(paused ? 'play' : 'pause'); setPaused(!paused); }}>
+            disabled={!video} onClick={() => { control(paused ? 'play' : 'pause'); setPaused(!paused); }}>
             {paused ? <Play /> : <Pause />}</button>
           <button aria-label={muted ? 'Ativar som' : 'Silenciar'} title={muted ? 'Ativar som' : 'Silenciar'}
-            onClick={() => {
+            disabled={!video} onClick={() => {
               soundEnabled.current = muted;
               control(muted ? 'unmute' : 'mute');
               setMuted(!muted);
             }}>{muted ? <VolumeX /> : <Volume2 />}</button>
-          <a href={video.platform === 'tiktok' ? `https://www.tiktok.com/video/${video.id}`
+          {video ? <a href={video.platform === 'tiktok' ? `https://www.tiktok.com/video/${video.id}`
             : `https://www.youtube.com/watch?v=${video.id}`} target="_blank" rel="noreferrer"
             aria-label="Abrir original" title="Abrir original"><ExternalLink /></a>
+            : <button disabled aria-label="Abrir original"><ExternalLink /></button>}
+        </>
+        {document.fullscreenEnabled && <button aria-label={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+          title={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'} onClick={() => {
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+            else document.documentElement.requestFullscreen().catch(() => {});
+          }}>{fullscreen ? <Minimize2 /> : <Maximize2 />}</button>}
+      </aside>
+      {searchOpen && <form className="direct-search" onSubmit={submitSearch}
+        onKeyDown={event => { if (event.key === 'Escape') setSearchOpen(false); }}>
+        <input type="search" autoFocus minLength={2} maxLength={100} placeholder="Buscar vídeos"
+          aria-label="Buscar vídeos" value={searchDraft} onChange={event => setSearchDraft(event.target.value)} />
+      </form>}
+      <AboutDialog dialogRef={aboutDialog} />
+      {video && <dialog ref={infoDialog} className="topics-dialog video-details" aria-labelledby="video-details-title">
+        <div className="topics-heading">
+          <h2 id="video-details-title">Informações do vídeo</h2>
+          <button onClick={() => infoDialog.current?.close()} aria-label="Fechar">×</button>
+        </div>
+        <h3>{video.title}</h3>
+        <p>{video.description || 'Descrição indisponível.'}</p>
+      </dialog>}
+      <nav className="legal-links" aria-label="Documentos legais">
+        <a href="/termos">Termos de Uso</a>
+        <a href="/privacidade">Privacidade</a>
+      </nav>
+      {video && <div className="bottom-bar">
+        <div className="video-info">
+          <span>{video.platform === 'tiktok' ? 'TikTok' : 'YouTube'} - {video.topic === 'busca' ? searchTerm : 'Em alta'}</span>
         </div>
         {error && <button className="feed-message" onClick={loadMore}>Buscar mais vídeos</button>}
         {exhausted && feed.index === feed.videos.length - 1 &&
@@ -283,4 +328,12 @@ function App() {
   );
 }
 
-createRoot(document.getElementById('root')).render(<App />);
+const legalPath = window.location.pathname.replace(/\/$/, '');
+createRoot(document.getElementById('root')).render(
+  ['', '/'].includes(legalPath) ? <App /> :
+    ['/termos', '/privacidade'].includes(legalPath) ? <LegalPage path={legalPath} /> :
+      <main className="empty">
+        <h1>Página não encontrada</h1>
+        <a href="/">Voltar ao VERTICAL</a>
+      </main>
+);
