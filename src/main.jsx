@@ -1,108 +1,285 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { mockVideos, shuffleVideos, topics } from './data/mockVideos';
+import { ExternalLink, Maximize2, Minimize2, Pause, Play, SlidersHorizontal, Volume2, VolumeX } from 'lucide-react';
 import './style.css';
+
+const topics = ['humor', 'receitas', 'tecnologia', 'natureza'];
+const orders = ['relevance', 'date', 'viewCount'];
+
+function shuffle(items) {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+function readableTitle(title) {
+  const entities = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' };
+  return title.replace(/&(amp|quot|apos|lt|gt|#\d+|#x[\da-f]+);/gi, (match, name) => {
+    if (name[0] !== '#') return entities[name.toLowerCase()] || match;
+    const value = name[1]?.toLowerCase() === 'x'
+      ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+    return value > 0 && value <= 0x10ffff ? String.fromCodePoint(value) : match;
+  });
+}
 
 function App() {
   const [selected, setSelected] = useState([]);
-  const [order, setOrder] = useState(() => shuffleVideos(mockVideos));
-  const [index, setIndex] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const videos = useMemo(
-    () => order.filter(video => !selected.length || selected.includes(video.topic)),
-    [order, selected]
-  );
-  const video = videos[index];
+  const [feed, setFeed] = useState({ videos: [], index: 0 });
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [exhausted, setExhausted] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const session = useRef(null);
+  const seen = useRef(new Set());
+  const soundEnabled = useRef(true);
+  const frame = useRef(null);
+  const surface = useRef(null);
+  const touchY = useRef(null);
+  const lastMove = useRef(0);
+  const wheelDelta = useRef(0);
+  const wheelTime = useRef(0);
+  const video = feed.videos[feed.index];
+  const source = useMemo(() => {
+    if (!video) return '';
+    if (video.platform === 'tiktok') {
+      return `https://www.tiktok.com/player/v1/${video.id}?autoplay=1&muted=${Number(!soundEnabled.current)}&controls=0`;
+    }
+    return `https://www.youtube-nocookie.com/embed/${video.id}?autoplay=1&mute=${Number(!soundEnabled.current)}&playsinline=1&enablejsapi=1&controls=0`;
+  }, [video]);
 
-  function toggleTopic(topic) {
-    setSelected(current => current.includes(topic)
-      ? current.filter(item => item !== topic) : [...current, topic]);
-    setIndex(0);
-    setPlaying(false);
-  }
-
-  const move = useCallback((direction) => {
-    setIndex(current => (current + direction + videos.length) % videos.length);
-    setPlaying(false);
-  }, [videos.length]);
-
-  function reshuffle() {
-    setOrder(shuffleVideos(mockVideos));
-    setIndex(0);
-    setPlaying(false);
-  }
+  const loadMore = useCallback(async () => {
+    const current = session.current;
+    if (!current || current.busy) return;
+    current.busy = true;
+    setLoading(true);
+    setError('');
+    try {
+      let fresh = [];
+      for (let round = 0; round < 2 && !fresh.length; round++) {
+        const available = current.cursors.filter(cursor => !cursor.done);
+        if (!available.length) break;
+        const pages = await Promise.all(available.map(async cursor => {
+          const query = new URLSearchParams({
+            topic: cursor.topic, order: orders[cursor.orderIndex], page: cursor.page,
+          });
+          const response = await fetch(`/api/videos?${query}`, { signal: current.controller.signal });
+          if (!response.headers.get('content-type')?.includes('application/json')) {
+            throw new Error(import.meta.env.DEV
+              ? 'Reinicie o servidor local para carregar a busca de vídeos.'
+              : 'A busca de vídeos não está disponível agora.');
+          }
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'Não foi possível buscar vídeos.');
+          return { cursor, data };
+        }));
+        if (session.current !== current) return;
+        for (const { cursor, data } of pages) {
+          cursor.page = data.nextPage || '';
+          if (!cursor.page) {
+            cursor.orderIndex++;
+            cursor.done = cursor.orderIndex >= orders.length;
+          }
+          for (const item of data.videos) {
+            const key = `${item.platform}:${item.id}`;
+            if (seen.current.has(key)) continue;
+            seen.current.add(key);
+            fresh.push({ ...item, title: readableTitle(item.title) });
+          }
+        }
+      }
+      const done = current.cursors.every(cursor => cursor.done);
+      setExhausted(done);
+      if (fresh.length) {
+        const pending = current.pendingAdvance;
+        current.pendingAdvance = false;
+        setFeed(previous => {
+          const drop = Math.max(0, previous.index - 30);
+          const advance = pending && previous.videos.length > 0 &&
+            previous.index === previous.videos.length - 1;
+          return {
+            videos: [...previous.videos.slice(drop), ...shuffle(fresh)],
+            index: previous.index - drop + (advance ? 1 : 0),
+          };
+        });
+      } else {
+        current.pendingAdvance = false;
+        if (!done) setError('Nenhum vídeo novo nesta busca. Tente buscar mais.');
+      }
+    } catch (cause) {
+      if (cause.name !== 'AbortError' && session.current === current) {
+        current.pendingAdvance = false;
+        setError(cause.message || 'Não foi possível buscar vídeos.');
+      }
+    } finally {
+      if (session.current === current) {
+        current.busy = false;
+        setLoading(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    function handleKey(event) {
-      if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const controller = new AbortController();
+    session.current = {
+      controller, busy: false, pendingAdvance: false,
+      cursors: (selected.length ? selected : topics).map(topic => ({
+        topic, page: '', orderIndex: 0, done: false,
+      })),
+    };
+    setFeed({ videos: [], index: 0 });
+    setExhausted(false);
+    setPaused(false);
+    setMuted(!soundEnabled.current);
+    loadMore();
+    return () => { controller.abort(); session.current = null; };
+  }, [selected, loadMore]);
+
+  useEffect(() => {
+    if (feed.videos.length && feed.index >= feed.videos.length - 3 &&
+        !loading && !error && !exhausted) loadMore();
+  }, [feed, loading, error, exhausted, loadMore]);
+
+  const move = useCallback(direction => {
+    setFiltersOpen(false);
+    if (direction < 0) {
+      if (feed.index > 0) setFeed(current => ({ ...current, index: current.index - 1 }));
+    } else if (feed.index < feed.videos.length - 1) {
+      setFeed(current => ({ ...current, index: current.index + 1 }));
+    } else if (!exhausted && session.current) {
+      session.current.pendingAdvance = true;
+      loadMore();
+    }
+    setPaused(false);
+    setMuted(!soundEnabled.current);
+  }, [feed, exhausted, loadMore]);
+
+  useEffect(() => {
+    const element = surface.current;
+    function onWheel(event) {
+      if (event.target.closest('button, a, .filters-panel')) return;
+      event.preventDefault();
+      const now = Date.now();
+      if (now - wheelTime.current > 180) wheelDelta.current = 0;
+      wheelTime.current = now;
+      if (now - lastMove.current < 700) return;
+      wheelDelta.current += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 500 : 1);
+      if (Math.abs(wheelDelta.current) >= 45) {
+        move(wheelDelta.current > 0 ? 1 : -1);
+        wheelDelta.current = 0;
+        lastMove.current = now;
+      }
+    }
+    function onKey(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || filtersOpen ||
+          event.target.closest('input, textarea, select')) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         move(event.key === 'ArrowDown' ? 1 : -1);
       }
     }
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [move]);
+    element.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('keydown', onKey);
+    return () => {
+      element.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [move, filtersOpen]);
+
+  useEffect(() => {
+    function syncFullscreen() { setFullscreen(Boolean(document.fullscreenElement)); }
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen);
+  }, []);
+
+  function control(action) {
+    const target = frame.current?.contentWindow;
+    if (!target || !video) return;
+    if (video.platform === 'tiktok') {
+      const commands = { pause: 'pause', play: 'play', mute: 'mute', unmute: 'unMute' };
+      target.postMessage({ type: commands[action], 'x-tiktok-player': true }, 'https://www.tiktok.com');
+    } else {
+      const commands = { pause: 'pauseVideo', play: 'playVideo', mute: 'mute', unmute: 'unMute' };
+      target.postMessage(JSON.stringify({ event: 'command', func: commands[action], args: [] }),
+        'https://www.youtube-nocookie.com');
+    }
+  }
+
+  function toggleTopic(topic) {
+    setSelected(current => current.includes(topic)
+      ? current.filter(item => item !== topic) : [...current, topic]);
+  }
 
   return (
-    <div className="app">
-      <header className="header">
-        <div className="brand"><span className="brand-mark" aria-hidden="true">▶</span> VERTICAL</div>
-        <span className="status"><span /> Modo visitante</span>
+    <main ref={surface} className="feed" aria-label="Feed de vídeos"
+      onTouchStart={event => {
+        if (!event.target.closest('button, a, .filters-panel')) touchY.current = event.touches[0].clientY;
+      }}
+      onTouchEnd={event => {
+        if (touchY.current === null) return;
+        const distance = touchY.current - event.changedTouches[0].clientY;
+        touchY.current = null;
+        if (Math.abs(distance) > 55) move(distance > 0 ? 1 : -1);
+      }}
+      onTouchCancel={() => { touchY.current = null; }}>
+      <div className="stage" onClick={() => { if (!paused) control('play'); }}>
+        {video && <iframe key={`${video.platform}-${video.id}`} ref={frame} src={source}
+          title={video.title} loading="lazy" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+          allowFullScreen tabIndex={-1} />}
+        {!video && <div className="empty" role="status">
+          <p>{loading ? 'Buscando vídeos públicos…' : error || 'Não há vídeos novos disponíveis agora.'}</p>
+          {!loading && !exhausted && <button onClick={event => { event.stopPropagation(); loadMore(); }}>Tentar novamente</button>}
+        </div>}
+      </div>
+      <header className="topbar">
+        <div className="brand"><span aria-hidden="true">▶</span> VERTICAL</div>
+        <div className="top-actions">
+          {document.fullscreenEnabled && <button aria-label={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+            title={fullscreen ? 'Sair da tela cheia' : 'Tela cheia'} onClick={() => {
+              if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+              else document.documentElement.requestFullscreen().catch(() => {});
+            }}>{fullscreen ? <Minimize2 /> : <Maximize2 />}</button>}
+          <button aria-label="Temas" title="Temas" aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen(!filtersOpen)}><SlidersHorizontal /></button>
+        </div>
       </header>
-      <main className="workspace">
-        <section className="intro" aria-labelledby="heading">
-          <p className="eyebrow">EXPLORE O FEED</p>
-          <h1 id="heading">Vídeos em<br />movimento<span>.</span></h1>
-          <p className="description">Descubra vídeos curtos e escolha os temas que quer acompanhar.</p>
-          <div className="filters" aria-label="Filtrar por temas">
-            <p className="filter-label">Temas</p>
-            <div className="chips">
-              <button className={!selected.length ? 'chip active' : 'chip'}
-                aria-pressed={!selected.length}
-                onClick={() => { setSelected([]); setIndex(0); setPlaying(false); }}>Todos</button>
-              {topics.map(topic => (
-                <button key={topic} className={selected.includes(topic) ? 'chip active' : 'chip'}
-                  aria-pressed={selected.includes(topic)} onClick={() => toggleTopic(topic)}>
-                  {topic}
-                </button>
-              ))}
-            </div>
-          </div>
-        </section>
-        <section className="feed" aria-label="Vídeo atual">
-          {video && <div className="player">
-            {playing ? (
-              <iframe key={video.id} src={`https://www.youtube-nocookie.com/embed/${video.id}?autoplay=1&playsinline=1`}
-                title={video.title} loading="lazy" allow="autoplay; encrypted-media; picture-in-picture"
-                allowFullScreen />
-            ) : (
-              <div className={`facade ${video.topic}`}>
-                <div className="rings" aria-hidden="true"><i /><i /><i /><i /><i /></div>
-                <div className="facade-top"><span>YOUTUBE SHORTS</span><span>9:16</span></div>
-                <button className="play" onClick={() => setPlaying(true)} aria-label={`Reproduzir: ${video.title}`}>▶</button>
-                <div className="caption">
-                  <span className="tag">{video.topic}</span>
-                  <h2>{video.title}</h2>
-                  <p>Toque para reproduzir</p>
-                </div>
-              </div>
-            )}
-          </div>}
-        </section>
-        <aside className="navigation" aria-label="Navegação do feed">
-          <div className="position" aria-live="polite">
-            <span className="filter-label">Vídeo</span>
-            <strong>{String(index + 1).padStart(2, '0')} <small>/ {String(videos.length).padStart(2, '0')}</small></strong>
-          </div>
-          <div className="nav-buttons">
-            <button onClick={() => move(-1)} disabled={videos.length < 2} aria-label="Vídeo anterior">↑ <span>Anterior</span></button>
-            <button onClick={() => move(1)} disabled={videos.length < 2} aria-label="Próximo vídeo">↓ <span>Próximo</span></button>
-          </div>
-          <button className="shuffle" onClick={reshuffle}>⤨ <span>Embaralhar</span></button>
-        </aside>
-      </main>
-    </div>
+      {filtersOpen && <div className="filters-panel">
+        <p>Escolha os temas</p>
+        <div className="chips">
+          <button aria-pressed={!selected.length} onClick={() => setSelected([])}>Todos</button>
+          {topics.map(topic => <button key={topic} aria-pressed={selected.includes(topic)}
+            onClick={() => toggleTopic(topic)}>{topic}</button>)}
+        </div>
+      </div>}
+      {video && <div className="bottom-bar">
+        <div className="video-info">
+          <span>{video.platform === 'tiktok' ? 'TikTok' : 'YouTube'} · {video.topic}</span>
+          <strong>{video.title}</strong>
+        </div>
+        <div className="actions">
+          <button aria-label={paused ? 'Retomar' : 'Pausar'} title={paused ? 'Retomar' : 'Pausar'}
+            onClick={() => { control(paused ? 'play' : 'pause'); setPaused(!paused); }}>
+            {paused ? <Play /> : <Pause />}</button>
+          <button aria-label={muted ? 'Ativar som' : 'Silenciar'} title={muted ? 'Ativar som' : 'Silenciar'}
+            onClick={() => {
+              soundEnabled.current = muted;
+              control(muted ? 'unmute' : 'mute');
+              setMuted(!muted);
+            }}>{muted ? <VolumeX /> : <Volume2 />}</button>
+          <a href={video.platform === 'tiktok' ? `https://www.tiktok.com/video/${video.id}`
+            : `https://www.youtube.com/watch?v=${video.id}`} target="_blank" rel="noreferrer"
+            aria-label="Abrir original" title="Abrir original"><ExternalLink /></a>
+        </div>
+        {error && <button className="feed-message" onClick={loadMore}>Buscar mais vídeos</button>}
+        {exhausted && feed.index === feed.videos.length - 1 &&
+          <span className="feed-message">Fim dos vídeos novos disponíveis nesta sessão.</span>}
+      </div>}
+    </main>
   );
 }
 
