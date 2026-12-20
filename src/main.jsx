@@ -3,12 +3,15 @@ import { createRoot } from 'react-dom/client';
 import { ExternalLink, Info, Maximize2, Minimize2, Pause, Play, Search, Volume2, VolumeX } from 'lucide-react';
 import LegalPage from './LegalPage';
 import AboutDialog from './AboutDialog';
+import { adultQueries } from './data/adultSearch';
 import './style.css';
 
 const orders = ['relevance', 'date', 'viewCount'];
 
 function makeSession(ids, search = '') {
-  const cursors = ids.map(topic => ({ topic, page: '', orderIndex: 0, done: false }));
+  const cursors = ids.length === 1 && ids[0] === 'adulto18'
+    ? shuffle(adultQueries.map((_, variant) => ({ topic: 'adulto18', variant, page: '', orderIndex: 0, done: false })))
+    : ids.map(topic => ({ topic, page: '', orderIndex: 0, done: false }));
   return {
     controller: new AbortController(), busy: false, pendingAdvance: false, cursorOffset: 0,
     cursors, search,
@@ -38,6 +41,8 @@ function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchDraft, setSearchDraft] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [adultMode, setAdultMode] = useState(false);
+  const ageDialog = useRef(null);
   const [feed, setFeed] = useState({ videos: [], index: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -155,7 +160,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const current = makeSession(searchTerm ? ['busca'] : ['em-alta'], searchTerm);
+    const current = makeSession(adultMode ? ['adulto18'] : searchTerm ? ['busca'] : ['em-alta'], searchTerm);
     session.current = current;
     seen.current.clear();
     setFeed({ videos: [], index: 0 });
@@ -165,7 +170,7 @@ function App() {
     setMuted(!soundEnabled.current);
     loadMore();
     return () => { session.current?.controller.abort(); session.current = null; };
-  }, [searchTerm, loadMore]);
+  }, [adultMode, searchTerm, loadMore]);
 
   useEffect(() => {
     if (feed.videos.length && feed.index >= feed.videos.length - 3 &&
@@ -202,7 +207,7 @@ function App() {
       }
     }
     function onKey(event) {
-      if (event.altKey || event.ctrlKey || event.metaKey || infoDialog.current?.open || aboutDialog.current?.open ||
+      if (event.altKey || event.ctrlKey || event.metaKey || ageDialog.current?.open || infoDialog.current?.open || aboutDialog.current?.open ||
           event.target.closest('input, textarea, select')) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
@@ -239,6 +244,7 @@ function App() {
   function submitSearch(event) {
     event.preventDefault();
     const next = searchDraft.trim();
+    setAdultMode(false);
     setSearchTerm(next);
     setSearchOpen(false);
   }
@@ -246,7 +252,7 @@ function App() {
   return (
     <main ref={surface} className="feed" aria-label="Feed de vídeos"
       onTouchStart={event => {
-        if (searchOpen || infoDialog.current?.open || aboutDialog.current?.open) return;
+        if (searchOpen || ageDialog.current?.open || infoDialog.current?.open || aboutDialog.current?.open) return;
         if (!event.target.closest('button, a, .filters-panel')) touchY.current = event.touches[0].clientY;
       }}
       onTouchEnd={event => {
@@ -267,11 +273,18 @@ function App() {
       </div>
       <header className="topbar">
         <div className="brand">VERTICAL</div>
+        <button className="adult-shortcut" aria-label="Conteúdo +18" title="Conteúdo +18"
+          aria-pressed={adultMode} onClick={() => {
+            if (adultMode) setAdultMode(false);
+            else ageDialog.current?.showModal();
+          }}>
+          <img src="/vertical-bikini.png" alt="" />
+        </button>
       </header>
       <aside className="actions video-tools" aria-label="Controles do vídeo">
         <button aria-label="Sobre o VERTICAL" title="Sobre o VERTICAL" aria-haspopup="dialog"
           onClick={() => aboutDialog.current?.showModal()}>
-          <img src="/vertical-symbol.svg" alt="" />
+          <img src="/vertical-logo.png" alt="" />
         </button>
         <button aria-label="Buscar vídeos" title="Buscar vídeos" aria-expanded={searchOpen}
           onClick={() => { setSearchDraft(searchTerm); setSearchOpen(!searchOpen); }}><Search /></button>
@@ -304,6 +317,19 @@ function App() {
           aria-label="Buscar vídeos" value={searchDraft} onChange={event => setSearchDraft(event.target.value)} />
       </form>}
       <AboutDialog dialogRef={aboutDialog} />
+      <dialog ref={ageDialog} className="age-dialog" aria-labelledby="age-title">
+        <h2 id="age-title">Conteúdo +18</h2>
+        <p>Você confirma que tem 18 anos ou mais?</p>
+        <div>
+          <button onClick={() => ageDialog.current?.close()}>Voltar</button>
+          <button onClick={() => {
+            setSearchOpen(false);
+            setSearchTerm('');
+            setAdultMode(true);
+            ageDialog.current?.close();
+          }}>Tenho 18 anos ou mais</button>
+        </div>
+      </dialog>
       {video && <dialog ref={infoDialog} className="topics-dialog video-details" aria-labelledby="video-details-title">
         <div className="topics-heading">
           <h2 id="video-details-title">Informações do vídeo</h2>
@@ -318,7 +344,7 @@ function App() {
       </nav>
       {video && <div className="bottom-bar">
         <div className="video-info">
-          <span>{video.platform === 'tiktok' ? 'TikTok' : 'YouTube'} - {video.topic === 'busca' ? searchTerm : 'Em alta'}</span>
+          <span>{video.platform === 'tiktok' ? 'TikTok' : 'YouTube'} - {video.topic === 'adulto18' ? '+18' : video.topic === 'busca' ? searchTerm : 'Em alta'}</span>
         </div>
         {error && <button className="feed-message" onClick={loadMore}>Buscar mais vídeos</button>}
         {exhausted && feed.index === feed.videos.length - 1 &&

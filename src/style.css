@@ -169,6 +169,13 @@ button:focus-visible, a:focus-visible { outline: 3px solid #c8fa66; outline-offs
 .video-tools svg, .video-tools img { filter: drop-shadow(0 1px 2px #000b); }
 .video-tools button:disabled { opacity: .45; cursor: default; }
 .video-tools img { width: 27px; height: 27px; }
+.topbar .adult-shortcut {
+  position: static; width: 44px; height: 44px; min-height: 44px;
+  display: grid; place-items: center; padding: 0; border: 0; background: transparent;
+  backdrop-filter: none; pointer-events: auto;
+}
+.adult-shortcut img { width: 36px; height: 36px; object-fit: cover; border-radius: 8px; }
+.adult-shortcut[aria-pressed="true"] img { outline: 2px solid #c8fa66; }
 .direct-search {
   position: absolute; z-index: 4; top: max(42px, env(safe-area-inset-top));
   left: 50%; transform: translateX(-50%); width: min(420px, calc(100% - 24px));

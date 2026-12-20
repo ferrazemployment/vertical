@@ -35,7 +35,7 @@ export default function AboutDialog({ dialogRef }) {
           })}
         </div>
         <div className="about-copy">
-          <img src="/vertical-mark.svg" alt="" />
+          <img src="/vertical-logo.png" alt="" />
           <p className="about-kicker">Vídeos curtos em um só lugar</p>
           <h2 id="about-title">VERTICAL</h2>
           <p>Explore vídeos verticais de diferentes plataformas em um feed organizado por temas.</p>
